@@ -1,4 +1,4 @@
-# to-av1-for-storage
+# convert-video-for-storage
 
 Two small, dependency-light Bash scripts that re-encode videos for
 **space-efficient long-term storage** while keeping quality high. Point either
