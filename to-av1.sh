@@ -23,7 +23,9 @@ set -o pipefail
 readonly AV1_DIR="av1"                 # name of the output subfolder
 readonly DEFAULT_CRF=30                # 0-63; lower = better quality, bigger
 readonly DEFAULT_PRESET=6              # 0-13; lower = slower encode, smaller file
-readonly DEFAULT_CONTAINER="mkv"       # mkv | mp4
+readonly DEFAULT_CONTAINER="mp4"       # mkv | mp4
+readonly DEFAULT_RESOLUTION="none"     # none | 2160p | 1440p | 1080p | 720p | 480p
+readonly VALID_RESOLUTIONS="none 2160p 1440p 1080p 720p 480p"
 readonly PER_CHANNEL_KBPS=64           # Opus bitrate per audio channel
 readonly FALLBACK_AUDIO_BITRATE="128k" # used when channel count is unknown
 readonly PIXFMT_10BIT="yuv420p10le"
@@ -38,6 +40,7 @@ readonly VIDEO_EXTENSIONS="mp4 mkv mov avi webm m4v mpg mpeg wmv flv ts m2ts mts
 CRF="$DEFAULT_CRF"
 PRESET="$DEFAULT_PRESET"
 CONTAINER="$DEFAULT_CONTAINER"
+RESOLUTION="$DEFAULT_RESOLUTION"
 PIXFMT="$PIXFMT_10BIT"
 AUDIO_BITRATE_OVERRIDE=""
 FORCE=0          # re-encode even if the source is already AV1
@@ -82,7 +85,15 @@ Quality / size:
   -a, --audio-bitrate BR  Force Opus bitrate for all audio (e.g. 96k, 160k).
                           Default: ${PER_CHANNEL_KBPS}k per channel
                           (stereo -> $((PER_CHANNEL_KBPS * 2))k, 5.1 -> $((PER_CHANNEL_KBPS * 6))k).
-      --container EXT     Output container: mkv (default) or mp4.
+  -r, --resolution RES    Cap resolution to a preset, preserving aspect ratio
+                          and NEVER upscaling. One of: $VALID_RESOLUTIONS
+                          (default $DEFAULT_RESOLUTION). Sources already at or below
+                          the cap are left untouched. Presets are bounding
+                          boxes (2160p=3840x2160, 1080p=1920x1080, 720p=1280x720,
+                          480p=854x480), so portrait/ultrawide clips also fit.
+      --container EXT     Output container: mp4 (default) or mkv.
+                          mp4 -> Opus audio + mov_text subtitles.
+                          mkv -> Opus audio + copied subtitles.
       --8bit              Encode 8-bit ($PIXFMT_8BIT) instead of 10-bit.
 
 Behaviour:
@@ -95,6 +106,7 @@ Examples:
   $(basename "$0") -i ~/Videos/holiday.mov
   $(basename "$0") -i ~/Videos -i ~/Downloads/clip.mp4 --crf 28
   $(basename "$0") -i ~/Videos --preset 4 --crf 26   # slower, higher quality
+  $(basename "$0") -i ~/Videos -r 1080p              # cap at 1080p, no upscale
 EOF
 }
 
@@ -136,6 +148,40 @@ audio_bitrate_for() {
   fi
 }
 
+# resolution_box PRESET -> "WIDTH HEIGHT" bounding box (16:9 reference).
+resolution_box() {
+  case "$1" in
+    2160p) printf '3840 2160' ;;
+    1440p) printf '2560 1440' ;;
+    1080p) printf '1920 1080' ;;
+    720p)  printf '1280 720'  ;;
+    480p)  printf '854 480'   ;;
+    *)     printf '' ;;
+  esac
+}
+
+# scale_filter_for PATH -> a -vf "scale=..." value, or empty when no scaling
+# is needed. Downscales to fit inside the chosen box WITHOUT upscaling and
+# WITHOUT distorting the aspect ratio; output dimensions stay even.
+scale_filter_for() {
+  [[ "$RESOLUTION" == "none" ]] && return 0
+  local box w h sw sh
+  box="$(resolution_box "$RESOLUTION")"
+  w="${box%% *}"
+  h="${box##* }"
+  sw="$(probe v:0 width "$1")"
+  sh="$(probe v:0 height "$1")"
+  if [[ ! "$sw" =~ ^[0-9]+$ || ! "$sh" =~ ^[0-9]+$ ]]; then
+    warn "Could not read dimensions of $1; encoding at source resolution."
+    return 0
+  fi
+  # Only scale when the source exceeds the box in either dimension, so we
+  # never enlarge. force_original_aspect_ratio=decrease keeps the ratio.
+  if (( sw > w || sh > h )); then
+    printf 'scale=%s:%s:force_original_aspect_ratio=decrease:force_divisible_by=2' "$w" "$h"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Preconditions
 # ---------------------------------------------------------------------------
@@ -163,6 +209,12 @@ validate_options() {
     || { err "Preset must be an integer 0-13 (got '$PRESET')."; exit 1; }
   [[ "$CONTAINER" == "mkv" || "$CONTAINER" == "mp4" ]] \
     || { err "Container must be 'mkv' or 'mp4' (got '$CONTAINER')."; exit 1; }
+  local valid res_ok=0
+  for valid in $VALID_RESOLUTIONS; do
+    [[ "$RESOLUTION" == "$valid" ]] && res_ok=1
+  done
+  [[ "$res_ok" -eq 1 ]] \
+    || { err "Resolution must be one of: $VALID_RESOLUTIONS (got '$RESOLUTION')."; exit 1; }
   if [[ -n "$AUDIO_BITRATE_OVERRIDE" && ! "$AUDIO_BITRATE_OVERRIDE" =~ ^[0-9]+[kK]?$ ]]; then
     err "Audio bitrate must look like '128k' or '128000' (got '$AUDIO_BITRATE_OVERRIDE')."
     exit 1
@@ -209,10 +261,15 @@ encode_one() {
 
   abr="$(audio_bitrate_for "$src")"
 
+  local vf plan_res
+  vf="$(scale_filter_for "$src")"
+  plan_res="$RESOLUTION"
+  [[ -n "$vf" ]] && plan_res="$RESOLUTION (downscale)"
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "DRY-RUN: $src"
     log "      -> $out"
-    log "         crf=$CRF preset=$PRESET pix=$PIXFMT audio=opus@$abr"
+    log "         crf=$CRF preset=$PRESET pix=$PIXFMT container=$CONTAINER res=$plan_res audio=opus@$abr"
     return
   fi
 
@@ -227,14 +284,21 @@ encode_one() {
 
   # Map the first video stream, all audio + subtitle streams, plus metadata
   # and chapters. Audio/subtitle maps use '?' so files without them still work.
-  if ffmpeg -hide_banner -loglevel warning -stats -y \
-      -i "$src" \
-      -map 0:v:0 -map 0:a? -map 0:s? \
-      -map_metadata 0 -map_chapters 0 \
-      -c:v libsvtav1 -preset "$PRESET" -crf "$CRF" -pix_fmt "$PIXFMT" \
-      -c:a libopus -b:a "$abr" -application audio \
-      -c:s copy \
-      "$tmp"; then
+  # Subtitle codec is container-aware: mkv copies as-is, mp4 needs mov_text
+  # (text subs only — image subs like PGS/VobSub can't live in mp4).
+  local cmd scodec="copy"
+  [[ "$CONTAINER" == "mp4" ]] && scodec="mov_text"
+  cmd=(ffmpeg -hide_banner -loglevel warning -stats -y
+       -i "$src"
+       -map 0:v:0 -map 0:a? -map 0:s?
+       -map_metadata 0 -map_chapters 0)
+  [[ -n "$vf" ]] && cmd+=(-vf "$vf")
+  cmd+=(-c:v libsvtav1 -preset "$PRESET" -crf "$CRF" -pix_fmt "$PIXFMT"
+        -c:a libopus -b:a "$abr" -application audio
+        -c:s "$scodec"
+        "$tmp")
+
+  if "${cmd[@]}"; then
     mv -f "$tmp" "$out"
     in_bytes="$(filesize "$src")"
     out_bytes="$(filesize "$out")"
@@ -295,6 +359,7 @@ parse_args() {
       -c|--crf)           [[ $# -ge 2 ]] || { err "$1 needs a value."; exit 1; }; CRF="$2"; shift 2 ;;
       -p|--preset)        [[ $# -ge 2 ]] || { err "$1 needs a value."; exit 1; }; PRESET="$2"; shift 2 ;;
       -a|--audio-bitrate) [[ $# -ge 2 ]] || { err "$1 needs a value."; exit 1; }; AUDIO_BITRATE_OVERRIDE="$2"; shift 2 ;;
+      -r|--resolution)    [[ $# -ge 2 ]] || { err "$1 needs a value."; exit 1; }; RESOLUTION="$2"; shift 2 ;;
       --container)        [[ $# -ge 2 ]] || { err "$1 needs a value."; exit 1; }; CONTAINER="$2"; shift 2 ;;
       --8bit)             PIXFMT="$PIXFMT_8BIT"; shift ;;
       -f|--force)         FORCE=1; shift ;;
